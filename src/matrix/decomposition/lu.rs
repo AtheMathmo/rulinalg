@@ -4,7 +4,7 @@ use matrix::PermutationMatrix;
 use vector::Vector;
 use error::{Error, ErrorKind};
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cmp;
 
 use libnum::{Float, Zero, One};
@@ -166,24 +166,22 @@ impl<T: 'static + Float> PartialPivLu<T> {
         let mut lu = matrix;
         let mut p = PermutationMatrix::identity(n);
 
-        for index in 0..n {
-            let mut curr_max_idx = index;
-            let mut curr_max = lu[[curr_max_idx, curr_max_idx]];
+        if n > LU_BLOCK_SIZE {
+            return decompose_blocked(lu, p);
+        }
 
-            for i in (curr_max_idx+1)..n {
-                if lu[[i, index]].abs() > curr_max.abs() {
-                    curr_max = lu[[i, index]];
-                    curr_max_idx = i;
-                }
-            }
-            if curr_max.abs() < T::epsilon() {
+        for index in 0..n {
+            let (curr_max_idx, curr_max_abs) = find_pivot_in_col(&lu.data, n, index);
+            if curr_max_abs < T::epsilon() {
                 return Err(Error::new(ErrorKind::DivByZero,
                     "The matrix is too ill-conditioned for
                      LU decomposition with partial pivoting."));
             }
 
-            lu.swap_rows(index, curr_max_idx);
-            p.swap_rows(index, curr_max_idx);
+            if curr_max_idx != index {
+                lu.swap_rows(index, curr_max_idx);
+                p.swap_rows(index, curr_max_idx);
+            }
 
             gaussian_elimination(&mut lu, index);
         }
@@ -191,6 +189,477 @@ impl<T: 'static + Float> PartialPivLu<T> {
             lu: lu,
             p: p.inverse()
         })
+    }
+}
+
+/// Panel width for right-looking blocked LU decomposition.
+/// Chosen so an 8-column `f64` (or 16-column `f32`) packed `U12` strip occupies
+/// `32 * 8 * 8 = 2048` bytes on the stack, well inside L1D without conflict misses.
+const LU_BLOCK_SIZE: usize = 32;
+
+/// Finds the row index `>= index` with maximum absolute value in column `index`,
+/// preserving exact first-maximum tie breaking (`>`).
+#[inline]
+fn find_pivot_in_col<T: Float>(data: &[T], n: usize, index: usize) -> (usize, T) {
+    let mut curr_max_idx = index;
+    let mut curr_max_abs = data[index * n + index].abs();
+
+    for i in (index + 1)..n {
+        let val_abs = data[i * n + index].abs();
+        if val_abs > curr_max_abs {
+            curr_max_abs = val_abs;
+            curr_max_idx = i;
+        }
+    }
+    (curr_max_idx, curr_max_abs)
+}
+
+/// Right-looking panel-blocked LU decomposition with partial pivoting.
+/// Preserves the exact IEEE-754 multiply-subtract order of unblocked LU
+/// (`a[i, j] = a[i, j] - l[i, p] * u[p, j]` for `p = 0..min(i, j)`).
+fn decompose_blocked<T: 'static + Float>(
+    mut lu: Matrix<T>,
+    mut p: PermutationMatrix<T>,
+) -> Result<PartialPivLu<T>, Error> {
+    let n = lu.cols;
+    let mut j0 = 0;
+
+    while j0 < n {
+        let j1 = cmp::min(j0 + LU_BLOCK_SIZE, n);
+
+        // Factor the current vertical panel [j0..n, j0..j1].
+        for index in j0..j1 {
+            let (curr_max_idx, curr_max_abs) = find_pivot_in_col(&lu.data, n, index);
+            if curr_max_abs < T::epsilon() {
+                return Err(Error::new(ErrorKind::DivByZero,
+                    "The matrix is too ill-conditioned for
+                     LU decomposition with partial pivoting."));
+            }
+
+            if curr_max_idx != index {
+                lu.swap_rows(index, curr_max_idx);
+                p.swap_rows(index, curr_max_idx);
+            }
+
+            elim_submatrix(&mut lu.data, n, index, index + 1, n, index + 1, j1, true);
+        }
+
+        if j1 < n {
+            // Solve L11 * U12 = A12 in place for rows j0..j1, cols j1..n.
+            for k in j0..j1 {
+                elim_submatrix(&mut lu.data, n, k, k + 1, j1, j1, n, false);
+            }
+
+            // Update trailing submatrix A22 <- A22 - L21 * U12 in exact p-order.
+            sub_gemm_panel(&mut lu.data, n, j0, j1);
+        }
+
+        j0 = j1;
+    }
+
+    Ok(PartialPivLu {
+        lu: lu,
+        p: p.inverse()
+    })
+}
+
+/// Applies row elimination `row[j] = row[j] - mult * piv_row[j]` for rows
+/// `row_start..row_end` and columns `col_start..col_end`.
+/// When `divide_pivot` is true, computes and stores `mult = row[piv_row] / piv_val`;
+/// otherwise reads the precomputed multiplier `row[piv_row]`.
+fn elim_submatrix<T: 'static + Float>(
+    data: &mut [T],
+    cols: usize,
+    piv_row: usize,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+    divide_pivot: bool,
+) {
+    if row_start >= row_end {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            if TypeId::of::<T>() == TypeId::of::<f64>() {
+                let s = unsafe {
+                    ::std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f64, data.len())
+                };
+                unsafe {
+                    elim_submatrix_avx2_f64(
+                        s, cols, piv_row, row_start, row_end, col_start, col_end, divide_pivot,
+                    );
+                }
+                return;
+            } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+                let s = unsafe {
+                    ::std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len())
+                };
+                unsafe {
+                    elim_submatrix_avx2_f32(
+                        s, cols, piv_row, row_start, row_end, col_start, col_end, divide_pivot,
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    elim_submatrix_generic(
+        data, cols, piv_row, row_start, row_end, col_start, col_end, divide_pivot,
+    );
+}
+
+/// Computes `A22 <- A22 - L21 * U12` in place in exact sequential `p = 0..jb`
+/// multiply-subtract order using register-blocked tiles.
+fn sub_gemm_panel<T: 'static + Float>(data: &mut [T], n: usize, j0: usize, j1: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            if TypeId::of::<T>() == TypeId::of::<f64>() {
+                let s = unsafe {
+                    ::std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f64, data.len())
+                };
+                unsafe { sub_gemm_panel_avx2_f64(s, n, j0, j1); }
+                return;
+            } else if TypeId::of::<T>() == TypeId::of::<f32>() {
+                let s = unsafe {
+                    ::std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len())
+                };
+                unsafe { sub_gemm_panel_avx2_f32(s, n, j0, j1); }
+                return;
+            }
+        }
+    }
+    sub_gemm_panel_generic(data, n, j0, j1);
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! impl_avx2_lu_kernels {
+    (
+        $ty:ty, $zero:expr, $lanes:expr, $strip:expr,
+        $elim_fn:ident, $gemm_fn:ident,
+        $set1:ident, $broadcast:ident, $loadu:ident, $storeu:ident, $mul:ident, $sub:ident
+    ) => {
+        /// AVX2 4-row elimination kernel preserving exact non-FMA IEEE-754 order.
+        #[target_feature(enable = "avx2")]
+        unsafe fn $elim_fn(
+            data: &mut [$ty],
+            cols: usize,
+            piv_row: usize,
+            row_start: usize,
+            row_end: usize,
+            col_start: usize,
+            col_end: usize,
+            divide_pivot: bool,
+        ) {
+            use std::arch::x86_64::*;
+
+            assert!(piv_row < row_start && row_end * cols <= data.len());
+            assert!(piv_row < cols && col_start <= col_end && col_end <= cols);
+
+            let base = data.as_mut_ptr();
+            let piv_val = *base.offset((piv_row * cols + piv_row) as isize);
+            let piv_ptr = base.offset((piv_row * cols + col_start) as isize) as *const $ty;
+            let tail_len = col_end - col_start;
+
+            let mut i = row_start;
+            while i + 4 <= row_end {
+                let r0 = base.offset((i * cols) as isize);
+                let r1 = base.offset(((i + 1) * cols) as isize);
+                let r2 = base.offset(((i + 2) * cols) as isize);
+                let r3 = base.offset(((i + 3) * cols) as isize);
+
+                let (m0, m1, m2, m3) = if divide_pivot {
+                    let m0 = *r0.offset(piv_row as isize) / piv_val;
+                    let m1 = *r1.offset(piv_row as isize) / piv_val;
+                    let m2 = *r2.offset(piv_row as isize) / piv_val;
+                    let m3 = *r3.offset(piv_row as isize) / piv_val;
+                    *r0.offset(piv_row as isize) = m0;
+                    *r1.offset(piv_row as isize) = m1;
+                    *r2.offset(piv_row as isize) = m2;
+                    *r3.offset(piv_row as isize) = m3;
+                    (m0, m1, m2, m3)
+                } else {
+                    (
+                        *r0.offset(piv_row as isize),
+                        *r1.offset(piv_row as isize),
+                        *r2.offset(piv_row as isize),
+                        *r3.offset(piv_row as isize),
+                    )
+                };
+
+                let d0 = r0.offset(col_start as isize);
+                let d1 = r1.offset(col_start as isize);
+                let d2 = r2.offset(col_start as isize);
+                let d3 = r3.offset(col_start as isize);
+
+                let vm0 = $set1(m0);
+                let vm1 = $set1(m1);
+                let vm2 = $set1(m2);
+                let vm3 = $set1(m3);
+
+                let mut j = 0;
+                while j + $lanes <= tail_len {
+                    let p = $loadu(piv_ptr.offset(j as isize));
+                    let v0 = $loadu(d0.offset(j as isize));
+                    let v1 = $loadu(d1.offset(j as isize));
+                    let v2 = $loadu(d2.offset(j as isize));
+                    let v3 = $loadu(d3.offset(j as isize));
+                    $storeu(d0.offset(j as isize), $sub(v0, $mul(vm0, p)));
+                    $storeu(d1.offset(j as isize), $sub(v1, $mul(vm1, p)));
+                    $storeu(d2.offset(j as isize), $sub(v2, $mul(vm2, p)));
+                    $storeu(d3.offset(j as isize), $sub(v3, $mul(vm3, p)));
+                    j += $lanes;
+                }
+                while j < tail_len {
+                    let p = *piv_ptr.offset(j as isize);
+                    *d0.offset(j as isize) = *d0.offset(j as isize) - m0 * p;
+                    *d1.offset(j as isize) = *d1.offset(j as isize) - m1 * p;
+                    *d2.offset(j as isize) = *d2.offset(j as isize) - m2 * p;
+                    *d3.offset(j as isize) = *d3.offset(j as isize) - m3 * p;
+                    j += 1;
+                }
+                i += 4;
+            }
+
+            while i < row_end {
+                let r = base.offset((i * cols) as isize);
+                let m = if divide_pivot {
+                    let m = *r.offset(piv_row as isize) / piv_val;
+                    *r.offset(piv_row as isize) = m;
+                    m
+                } else {
+                    *r.offset(piv_row as isize)
+                };
+                let d = r.offset(col_start as isize);
+                let vm = $set1(m);
+                let mut j = 0;
+                while j + $lanes <= tail_len {
+                    let p = $loadu(piv_ptr.offset(j as isize));
+                    let v = $loadu(d.offset(j as isize));
+                    $storeu(d.offset(j as isize), $sub(v, $mul(vm, p)));
+                    j += $lanes;
+                }
+                while j < tail_len {
+                    *d.offset(j as isize) = *d.offset(j as isize) - m * *piv_ptr.offset(j as isize);
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+
+        /// AVX2 4 x (2*lanes) register-blocked trailing update `A22 -= L21 * U12`
+        /// with a 2 KB stack-packed `U12` strip to avoid power-of-two L1 conflicts.
+        /// Preserves exact sequential non-FMA IEEE-754 `p = 0..jb` order.
+        #[target_feature(enable = "avx2")]
+        unsafe fn $gemm_fn(data: &mut [$ty], n: usize, j0: usize, j1: usize) {
+            use std::arch::x86_64::*;
+
+            assert!(j0 <= j1 && j1 <= n);
+            assert!(j1 - j0 <= LU_BLOCK_SIZE);
+            assert!(data.len() >= n * n);
+
+            let jb = j1 - j0;
+            let rem = n - j1;
+            let base = data.as_mut_ptr();
+            let u_base = base.offset((j0 * n + j1) as isize) as *const $ty;
+
+            let mut u_pack = [$zero; LU_BLOCK_SIZE * $strip];
+            let mut c = 0;
+            while c + $strip <= rem {
+                let mut src = u_base.offset(c as isize);
+                let mut dst = u_pack.as_mut_ptr();
+                for _ in 0..jb {
+                    $storeu(dst, $loadu(src));
+                    $storeu(dst.offset($lanes as isize), $loadu(src.offset($lanes as isize)));
+                    src = src.offset(n as isize);
+                    dst = dst.offset($strip as isize);
+                }
+
+                let mut i = j1;
+                while i + 4 <= n {
+                    let l0 = base.offset((i * n + j0) as isize) as *const $ty;
+                    let l1 = base.offset(((i + 1) * n + j0) as isize) as *const $ty;
+                    let l2 = base.offset(((i + 2) * n + j0) as isize) as *const $ty;
+                    let l3 = base.offset(((i + 3) * n + j0) as isize) as *const $ty;
+                    let a0 = base.offset((i * n + j1 + c) as isize);
+                    let a1 = base.offset(((i + 1) * n + j1 + c) as isize);
+                    let a2 = base.offset(((i + 2) * n + j1 + c) as isize);
+                    let a3 = base.offset(((i + 3) * n + j1 + c) as isize);
+
+                    let mut c00 = $loadu(a0);
+                    let mut c01 = $loadu(a0.offset($lanes as isize));
+                    let mut c10 = $loadu(a1);
+                    let mut c11 = $loadu(a1.offset($lanes as isize));
+                    let mut c20 = $loadu(a2);
+                    let mut c21 = $loadu(a2.offset($lanes as isize));
+                    let mut c30 = $loadu(a3);
+                    let mut c31 = $loadu(a3.offset($lanes as isize));
+
+                    let mut up = u_pack.as_ptr();
+                    for p in 0..jb {
+                        let u0 = $loadu(up);
+                        let u1 = $loadu(up.offset($lanes as isize));
+
+                        let lv0 = $broadcast(&*l0.offset(p as isize));
+                        c00 = $sub(c00, $mul(lv0, u0));
+                        c01 = $sub(c01, $mul(lv0, u1));
+
+                        let lv1 = $broadcast(&*l1.offset(p as isize));
+                        c10 = $sub(c10, $mul(lv1, u0));
+                        c11 = $sub(c11, $mul(lv1, u1));
+
+                        let lv2 = $broadcast(&*l2.offset(p as isize));
+                        c20 = $sub(c20, $mul(lv2, u0));
+                        c21 = $sub(c21, $mul(lv2, u1));
+
+                        let lv3 = $broadcast(&*l3.offset(p as isize));
+                        c30 = $sub(c30, $mul(lv3, u0));
+                        c31 = $sub(c31, $mul(lv3, u1));
+
+                        up = up.offset($strip as isize);
+                    }
+
+                    $storeu(a0, c00);
+                    $storeu(a0.offset($lanes as isize), c01);
+                    $storeu(a1, c10);
+                    $storeu(a1.offset($lanes as isize), c11);
+                    $storeu(a2, c20);
+                    $storeu(a2.offset($lanes as isize), c21);
+                    $storeu(a3, c30);
+                    $storeu(a3.offset($lanes as isize), c31);
+                    i += 4;
+                }
+                while i < n {
+                    let li = base.offset((i * n + j0) as isize) as *const $ty;
+                    let ai = base.offset((i * n + j1 + c) as isize);
+                    let mut c00 = $loadu(ai);
+                    let mut c01 = $loadu(ai.offset($lanes as isize));
+                    let mut up = u_pack.as_ptr();
+                    for p in 0..jb {
+                        let u0 = $loadu(up);
+                        let u1 = $loadu(up.offset($lanes as isize));
+                        let lv = $broadcast(&*li.offset(p as isize));
+                        c00 = $sub(c00, $mul(lv, u0));
+                        c01 = $sub(c01, $mul(lv, u1));
+                        up = up.offset($strip as isize);
+                    }
+                    $storeu(ai, c00);
+                    $storeu(ai.offset($lanes as isize), c01);
+                    i += 1;
+                }
+                c += $strip;
+            }
+
+            if c < rem {
+                let mut i = j1;
+                while i < n {
+                    let li = base.offset((i * n + j0) as isize) as *const $ty;
+                    let ai = base.offset((i * n + j1) as isize);
+                    let mut cc = c;
+                    if cc + $lanes <= rem {
+                        let mut v = $loadu(ai.offset(cc as isize));
+                        let mut u_row = u_base.offset(cc as isize);
+                        for p in 0..jb {
+                            let lv = $broadcast(&*li.offset(p as isize));
+                            v = $sub(v, $mul(lv, $loadu(u_row)));
+                            u_row = u_row.offset(n as isize);
+                        }
+                        $storeu(ai.offset(cc as isize), v);
+                        cc += $lanes;
+                    }
+                    while cc < rem {
+                        let mut s = *ai.offset(cc as isize);
+                        let mut u_row = u_base.offset(cc as isize);
+                        for p in 0..jb {
+                            s = s - *li.offset(p as isize) * *u_row;
+                            u_row = u_row.offset(n as isize);
+                        }
+                        *ai.offset(cc as isize) = s;
+                        cc += 1;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+impl_avx2_lu_kernels!(
+    f64, 0.0f64, 4, 8,
+    elim_submatrix_avx2_f64, sub_gemm_panel_avx2_f64,
+    _mm256_set1_pd, _mm256_broadcast_sd, _mm256_loadu_pd, _mm256_storeu_pd,
+    _mm256_mul_pd, _mm256_sub_pd
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_avx2_lu_kernels!(
+    f32, 0.0f32, 8, 16,
+    elim_submatrix_avx2_f32, sub_gemm_panel_avx2_f32,
+    _mm256_set1_ps, _mm256_broadcast_ss, _mm256_loadu_ps, _mm256_storeu_ps,
+    _mm256_mul_ps, _mm256_sub_ps
+);
+
+/// Safe portable fallback for `elim_submatrix` on non-AVX2 targets and generic `Float` types.
+fn elim_submatrix_generic<T: Float>(
+    data: &mut [T],
+    cols: usize,
+    piv_row: usize,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+    divide_pivot: bool,
+) {
+    let piv_val = data[piv_row * cols + piv_row];
+    let split = row_start * cols;
+    let (upper, lower) = data.split_at_mut(split);
+    let piv_tail = &upper[piv_row * cols + col_start..piv_row * cols + col_end];
+    let tail_len = piv_tail.len();
+    let mut rem = &mut lower[..(row_end - row_start) * cols];
+
+    while rem.len() >= cols {
+        let (row, rest) = rem.split_at_mut(cols);
+        rem = rest;
+        let mult = if divide_pivot {
+            let m = row[piv_row] / piv_val;
+            row[piv_row] = m;
+            m
+        } else {
+            row[piv_row]
+        };
+        let dst = &mut row[col_start..col_start + tail_len];
+        for j in 0..tail_len {
+            dst[j] = dst[j] - mult * piv_tail[j];
+        }
+    }
+}
+
+/// Safe portable fallback for `sub_gemm_panel` on non-AVX2 targets and generic `Float` types.
+fn sub_gemm_panel_generic<T: Float>(data: &mut [T], n: usize, j0: usize, j1: usize) {
+    let jb = j1 - j0;
+    let rem = n - j1;
+    let (upper, lower) = data.split_at_mut(j1 * n);
+    let u_block = &upper[j0 * n..j1 * n];
+
+    let mut lower_rem = lower;
+    while lower_rem.len() >= n {
+        let (row, rest) = lower_rem.split_at_mut(n);
+        lower_rem = rest;
+        let (l_part, a_row) = row.split_at_mut(j1);
+        let l_vec = &l_part[j0..j1];
+        for p in 0..jb {
+            let lv = l_vec[p];
+            let u_row = &u_block[p * n + j1..p * n + n];
+            for c in 0..rem {
+                a_row[c] = a_row[c] - lv * u_row[c];
+            }
+        }
     }
 }
 
@@ -600,19 +1069,10 @@ impl<T> FullPivLu<T> where T: Any + Float {
 
 /// Performs Gaussian elimination in the lower-right hand corner starting at
 /// (index, index).
-fn gaussian_elimination<T: Float>(lu: &mut Matrix<T>, index: usize) {
-
-    let piv_val = lu[[index, index]];
-
-    for i in (index+1)..lu.rows() {
-        let mult = lu[[i, index]] / piv_val;
-
-        lu[[i, index]] = mult;
-
-        for j in (index+1)..lu.cols() {
-            lu[[i, j]] = lu[[i,j]] - mult*lu[[index, j]];
-        }
-    }
+fn gaussian_elimination<T: 'static + Float>(lu: &mut Matrix<T>, index: usize) {
+    let rows = lu.rows();
+    let cols = lu.cols();
+    elim_submatrix(&mut lu.data, cols, index, index + 1, rows, index + 1, cols, true);
 }
 
 /// Performs forward substitution using the LU matrix
@@ -1015,5 +1475,133 @@ mod tests {
 
         assert_eq!(p.size(), 0);
         assert_eq!(q.size(), 0);
+    }
+
+    fn reference_partial_piv_lu<T: ::libnum::Float>(mut lu: Matrix<T>) -> Result<(Matrix<T>, PermutationMatrix<T>), ::error::Error> {
+        use matrix::BaseMatrixMut;
+        let n = lu.cols;
+        let mut p = PermutationMatrix::identity(n);
+        for index in 0..n {
+            let mut curr_max_idx = index;
+            let mut curr_max = lu[[index, index]];
+            for i in (index + 1)..n {
+                if lu[[i, index]].abs() > curr_max.abs() {
+                    curr_max = lu[[i, index]];
+                    curr_max_idx = i;
+                }
+            }
+            if curr_max.abs() < T::epsilon() {
+                return Err(::error::Error::new(::error::ErrorKind::DivByZero, "singular"));
+            }
+            lu.swap_rows(index, curr_max_idx);
+            p.swap_rows(index, curr_max_idx);
+            let piv_val = lu[[index, index]];
+            for i in (index + 1)..n {
+                let mult = lu[[i, index]] / piv_val;
+                lu[[i, index]] = mult;
+                for j in (index + 1)..n {
+                    lu[[i, j]] = lu[[i, j]] - mult * lu[[index, j]];
+                }
+            }
+        }
+        Ok((lu, p.inverse()))
+    }
+
+    fn deterministic_matrix_f64(n: usize, seed: u64) -> Matrix<f64> {
+        let mut state = seed;
+        let mut data = Vec::with_capacity(n * n);
+        for i in 0..n {
+            for j in 0..n {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let u = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+                let mut v = 2.0 * u - 1.0;
+                if i == j {
+                    v += (n as f64) * 0.5 + 2.0;
+                }
+                data.push(v);
+            }
+        }
+        Matrix::new(n, n, data)
+    }
+
+    #[test]
+    fn partial_piv_lu_blocked_matches_reference_f64() {
+        // Covers unblocked boundary (32), panel boundary + 1 (33), scalar tail (37),
+        // 4-lane remainder (36), 8-col strip + 4-lane + scalar tail (45, 71, 100).
+        for &(n, seed) in &[(0usize, 1u64), (1, 2), (7, 3), (32, 4), (33, 5), (37, 6), (45, 7), (64, 8), (71, 9), (100, 10)] {
+            let a = deterministic_matrix_f64(n, seed);
+            let (ref_lu, ref_p) = reference_partial_piv_lu(a.clone()).unwrap();
+            let got = PartialPivLu::decompose(a).unwrap();
+            assert_eq!(got.p, ref_p, "permutation mismatch at n={}", n);
+            for (idx, (&g, &r)) in got.lu.data().iter().zip(ref_lu.data().iter()).enumerate() {
+                assert_eq!(g.to_bits(), r.to_bits(), "f64 bit mismatch at n={} idx={}", n, idx);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_piv_lu_blocked_matches_reference_f32() {
+        // Covers 8-lane remainder, 16-col strip, scalar column tail, and row tail for f32.
+        for &(n, seed) in &[(1usize, 11u64), (9, 12), (32, 13), (33, 14), (41, 15), (57, 16), (73, 17)] {
+            let a64 = deterministic_matrix_f64(n, seed);
+            let a = Matrix::new(n, n, a64.data().iter().map(|&x| x as f32).collect::<Vec<f32>>());
+            let (ref_lu, ref_p) = reference_partial_piv_lu(a.clone()).unwrap();
+            let got = PartialPivLu::decompose(a).unwrap();
+            assert_eq!(got.p, ref_p, "f32 permutation mismatch at n={}", n);
+            for (idx, (&g, &r)) in got.lu.data().iter().zip(ref_lu.data().iter()).enumerate() {
+                assert_eq!(g.to_bits(), r.to_bits(), "f32 bit mismatch at n={} idx={}", n, idx);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_piv_lu_singular_beyond_first_panel() {
+        let mut a = deterministic_matrix_f64(45, 99);
+        for j in 0..45 {
+            let v = a[[5, j]];
+            a[[40, j]] = v;
+        }
+        let err = PartialPivLu::decompose(a).unwrap_err();
+        assert_eq!(*err.kind(), ::error::ErrorKind::DivByZero);
+    }
+
+    #[test]
+    fn lu_generic_fallbacks_match_dispatched_kernels() {
+        use super::{elim_submatrix, elim_submatrix_generic, sub_gemm_panel, sub_gemm_panel_generic};
+
+        let n = 45;
+        let base = deterministic_matrix_f64(n, 77).into_vec();
+
+        // Check elim_submatrix vs generic for divide_pivot = true and false
+        for &div_piv in &[true, false] {
+            let mut a = base.clone();
+            let mut b = base.clone();
+            elim_submatrix(&mut a, n, 3, 4, 41, 4, 37, div_piv);
+            elim_submatrix_generic(&mut b, n, 3, 4, 41, 4, 37, div_piv);
+            for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "elim mismatch div={} idx={}", div_piv, idx);
+            }
+        }
+
+        // Check sub_gemm_panel vs generic (covers 8-col strips, 4-col remainder, scalar tail, row tail)
+        let mut a = base.clone();
+        let mut b = base;
+        sub_gemm_panel(&mut a, n, 0, 32);
+        sub_gemm_panel_generic(&mut b, n, 0, 32);
+        for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "sub_gemm mismatch idx={}", idx);
+        }
+    }
+
+    #[test]
+    fn full_piv_lu_large_reconstructs_exact() {
+        let a = deterministic_matrix_f64(41, 55);
+        let LUPQ { l, u, p, q } = FullPivLu::decompose(a.clone()).unwrap().unpack();
+        let recon = p.inverse() * &l * &u * q.inverse();
+        assert_matrix_eq!(a, recon, comp = float, eps = 1e-11);
+        assert!(is_lower_triangular(&l));
+        assert!(is_upper_triangular(&u));
     }
 }
